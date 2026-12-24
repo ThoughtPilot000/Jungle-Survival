@@ -124,6 +124,8 @@ class JungleGUI:
         self.running = True
         self.sleep = None
         self.cheat_buf = ""
+        self.inv_filter = ""
+        self.fx = []
         self.changelog_scroll = 0
         self.save_scroll = 0
 
@@ -317,7 +319,11 @@ class JungleGUI:
                         self.screen = "menu"
                 elif self.screen == "game" and not self.modal:
                     self.cheat_buf = (self.cheat_buf + event.unicode)[-2:]
-                    if self.cheat_buf == "87":
+                    arrows = {pygame.K_UP: (0, 1), pygame.K_DOWN: (0, -1),
+                              pygame.K_LEFT: (-1, 0), pygame.K_RIGHT: (1, 0)}
+                    if event.key in arrows:
+                        self.move_selection(*arrows[event.key])
+                    elif self.cheat_buf == "87":
                         self.cheat_buf = ""
                         self.open_debug()
                     elif event.key == pygame.K_1:
@@ -364,6 +370,7 @@ class JungleGUI:
     # ---------- Global rendering ----------
     def draw(self):
         self.buttons = []
+        self.tooltip = None
         screen.fill(BG)
         if self.screen == "menu":
             self.draw_menu()
@@ -375,6 +382,9 @@ class JungleGUI:
             self.draw_saves()
         elif self.screen == "game":
             self.draw_game()
+        self.map_tooltip()
+        if self.tooltip:
+            self.draw_tooltip()
         if self.modal:
             self.draw_modal()
         if self.sleep:
@@ -496,7 +506,8 @@ class JungleGUI:
 
     def draw_map(self, rect):
         self.text("FIELD MAP", rect.x + 18, rect.y + 14, MED)
-        self.text("Click a discovered tile to inspect it.", rect.x + 18, rect.y + 45, TINY, MUTED)
+        self.text("Click a tile to inspect it.   P you   T truck   W wreck   B building   M machine   R resources   X marked",
+                  rect.x + 18, rect.y + 45, TINY, MUTED, rect.width - 36)
         area = pygame.Rect(rect.x + 18, rect.y + 78, rect.width - 36, rect.height - 96)
         world = self.world
         cell = max(12, min(34, area.width // max(1, world.width), area.height // max(1, world.height)))
@@ -525,8 +536,131 @@ class JungleGUI:
                     pygame.draw.rect(screen, GOLD, r, 2, border_radius=3)
                 elif self.selected_tile and (tile.x, tile.y) == (self.selected_tile.x, self.selected_tile.y):
                     pygame.draw.rect(screen, BLUE, r, 2, border_radius=3)
-                if cell >= 25 and tile.discovered:
-                    self.centered("P" if (tile.x, tile.y) == self.player.position else ("X" if tile.marked else "·"), r, SMALL, TEXT)
+                if cell >= 16 and tile.discovered:
+                    sym, col = self.tile_symbol(tile)
+                    if sym:
+                        self.centered(sym, r, SMALL if cell >= 26 else TINY, col)
+        self.draw_reach_outline()
+        self.draw_fx()
+
+    def tile_symbol(self, tile):
+        if (tile.x, tile.y) == self.player.position:
+            return "P", BLACK
+        if tile.marked:
+            return "X", TEXT
+        for s in tile.structures:
+            if item_name(s) == "Your Truck":
+                return "T", GOLD
+        if tile.structures:
+            return "W", RED
+        if tile.machines:
+            return "M", BLUE
+        if tile.buildings:
+            return "B", BLUE
+        if tile.resources:
+            return "R", GREEN
+        return "", TEXT
+
+    def map_tooltip(self):
+        if self.modal or self.sleep or self.screen != "game" or not hasattr(self, "map_area"):
+            return
+        pos = pygame.mouse.get_pos()
+        if not self.map_area.collidepoint(pos):
+            return
+        ox, oy, cell = self.map_geometry
+        gx, gy = (pos[0] - ox) // cell, (pos[1] - oy) // cell
+        if not (0 <= gx < self.world.width and 0 <= gy < self.world.height):
+            return
+        tile = self.world.get_tile(gx, self.world.height - 1 - gy)
+        lines = [(f"Tile {tile.x + 1} | {tile.y + 1}", GOLD)]
+        if (tile.x, tile.y) == self.player.position:
+            lines.append(("You are here", GREEN))
+        if not tile.discovered:
+            lines.append(("Unknown territory", MUTED))
+        else:
+            lines.append(("Explored" if tile.explored else "Discovered, not explored", MUTED))
+            for s in tile.structures:
+                lines.append((item_name(s), TEXT))
+            for b in tile.buildings:
+                lines.append((item_name(b), BLUE))
+            for m in tile.machines:
+                lines.append((item_name(m), BLUE))
+            for name, amount in tile.resources.items():
+                lines.append((f"{name} (level {amount})", GREEN))
+            if tile.marked:
+                lines.append(("Marked", RED))
+        self.tooltip = (lines, pos)
+
+    def draw_tooltip(self):
+        lines, (mx, my) = self.tooltip
+        w = max(SMALL.size(text)[0] for text, _ in lines) + 24
+        h = len(lines) * 22 + 16
+        x = min(mx + 16, W - w - 8)
+        y = min(my + 16, H - h - 8)
+        rect = pygame.Rect(x, y, w, h)
+        self.panel(rect, (18, 28, 23), GREEN_DARK, 8)
+        for i, (text, col) in enumerate(lines):
+            self.text(text, x + 12, y + 8 + i * 22, SMALL, col)
+
+    def move_selection(self, dx, dy):
+        base = self.selected_tile or self.world.get_tile(*self.player.position)
+        nx = max(0, min(self.world.width - 1, base.x + dx))
+        ny = max(0, min(self.world.height - 1, base.y + dy))
+        self.selected_tile = self.world.get_tile(nx, ny)
+        self.page = "tile"
+
+    def reachable_tiles(self):
+        px, py = self.player.position
+        r = self.travel_range
+        out = set()
+        for x in range(max(0, px - r), min(self.world.width, px + r + 1)):
+            for y in range(max(0, py - r), min(self.world.height, py + r + 1)):
+                if tile_in_range((x, y), (px, py), r):
+                    out.add((x, y))
+        return out
+
+    def tile_center(self, x, y):
+        ox, oy, cell = self.map_geometry
+        return ox + x * cell + cell // 2, oy + (self.world.height - 1 - y) * cell + cell // 2
+
+    def add_fx(self, kind, **data_):
+        self.fx.append({"kind": kind, "start": pygame.time.get_ticks(), **data_})
+
+    def draw_reach_outline(self):
+        ox, oy, cell = self.map_geometry
+        reach = self.reachable_tiles()
+        k = 0.5 + 0.5 * math.sin(pygame.time.get_ticks() / 280)
+        color = lerp_color((120, 98, 52), GOLD, k)
+        h = self.world.height
+        for (x, y) in reach:
+            px, py = ox + x * cell, oy + (h - 1 - y) * cell
+            if (x, y + 1) not in reach:
+                pygame.draw.line(screen, color, (px, py), (px + cell - 2, py), 3)
+            if (x, y - 1) not in reach:
+                pygame.draw.line(screen, color, (px, py + cell - 2), (px + cell - 2, py + cell - 2), 3)
+            if (x - 1, y) not in reach:
+                pygame.draw.line(screen, color, (px, py), (px, py + cell - 2), 3)
+            if (x + 1, y) not in reach:
+                pygame.draw.line(screen, color, (px + cell - 2, py), (px + cell - 2, py + cell - 2), 3)
+
+    def draw_fx(self):
+        now = pygame.time.get_ticks()
+        ox, oy, cell = self.map_geometry
+        self.fx = [f for f in self.fx if now - f["start"] < f["dur"]]
+        for f in self.fx:
+            p = (now - f["start"]) / f["dur"]
+            if f["kind"] == "travel":
+                a, b = self.tile_center(*f["from"]), self.tile_center(*f["to"])
+                head = (a[0] + (b[0] - a[0]) * min(1, p * 1.6), a[1] + (b[1] - a[1]) * min(1, p * 1.6))
+                pygame.draw.line(screen, lerp_color(GOLD, PANEL, p), a, head, 3)
+                pygame.draw.circle(screen, GOLD, (int(head[0]), int(head[1])), max(3, cell // 4))
+                at = b
+            else:
+                at = self.tile_center(*f["at"])
+            if f["kind"] == "ring" or p > 0.5:
+                q = p if f["kind"] == "ring" else (p - 0.5) * 2
+                pygame.draw.circle(screen, lerp_color(GREEN if f["kind"] == "ring" else GOLD, PANEL, q),
+                                   at, int(cell * (0.4 + q * 1.6)), 2)
 
     def handle_map_click(self, pos):
         if self.screen != "game":
@@ -596,11 +730,17 @@ class JungleGUI:
     def draw_inventory(self, rect):
         inv = self.player.inventory
         self.text("PLAYER INVENTORY", rect.x, rect.y, MED)
-        self.text(f"{inv.count()} items carried", rect.x, rect.y + 30, SMALL, MUTED)
+        flt = self.inv_filter.lower()
+        self.text(f"{inv.count()} items carried" + (f"   |   filter: {self.inv_filter}" if flt else ""),
+                  rect.x, rect.y + 30, SMALL, MUTED, rect.width - 180)
+        self.button("SEARCH", (rect.right - 162, rect.y, 82, 30),
+                    lambda: self.ask("SEARCH INVENTORY", "Item name contains", self._set_filter, self.inv_filter))
+        if flt:
+            self.button("CLEAR", (rect.right - 74, rect.y, 70, 30), lambda: self._set_filter(""))
         y = rect.y + 62
-        entries = list(inv.items.items())
+        entries = [e for e in inv.items.items() if flt in item_name(e[0]).lower()]
         if not entries:
-            self.text("Your inventory is empty.", rect.x, y, SMALL, MUTED)
+            self.text("No matching items." if flt else "Your inventory is empty.", rect.x, y, SMALL, MUTED)
         for item, amount in entries:
             if y > rect.bottom - 48:
                 break
@@ -611,6 +751,9 @@ class JungleGUI:
             self.button("REMOVE", (rect.right - 75, y + 4, 68, 30), lambda i=item: self.remove_inventory_item(i), color=(72, 43, 38))
             y += 44
         self.button("CLOSE", (rect.x, rect.bottom - 42, 100, 34), lambda: setattr(self, "page", "overview"))
+
+    def _set_filter(self, value):
+        self.inv_filter = value.strip()
 
     def draw_tools(self, rect):
         self.text("TOOL MANAGEMENT", rect.x, rect.y, MED)
@@ -650,7 +793,8 @@ class JungleGUI:
             for name, amount in tile.resources.items():
                 self.panel((rect.x, y, rect.width, 35), PANEL2, None, 6)
                 self.text(f"{name}  •  Level {amount}", rect.x + 10, y + 9, SMALL)
-                self.button("MINE", (rect.right - 78, y + 3, 68, 29), lambda n=name, t=tile: self.mine_resource(t, n))
+                self.button("MINE", (rect.right - 78, y + 3, 68, 29), lambda n=name, t=tile: self.mine_resource(t, n),
+                            disabled=(tile.x, tile.y) != tuple(self.player.position))
                 y += 40
         else:
             self.text("No known deposits.", rect.x, y, TINY, MUTED)
@@ -668,7 +812,8 @@ class JungleGUI:
                         break
                     self.panel((rect.x, y, rect.width, 34), PANEL2, None, 6)
                     self.text(item_name(obj), rect.x + 10, y + 8, SMALL)
-                    self.button("OPEN", (rect.right - 75, y + 3, 65, 28), lambda o=obj, k=kind, t=tile: self.open_tile_object(t, k, o))
+                    self.button("OPEN", (rect.right - 75, y + 3, 65, 28), lambda o=obj, k=kind, t=tile: self.open_tile_object(t, k, o),
+                                disabled=(tile.x, tile.y) != tuple(self.player.position))
                     y += 39
             else:
                 self.text("None", rect.x, y, TINY, MUTED)
@@ -814,6 +959,7 @@ class JungleGUI:
                      lambda: self._do_travel(tile))
 
     def _do_travel(self, tile):
+        self.add_fx("travel", **{"from": self.player.position, "to": (tile.x, tile.y), "dur": 900})
         self.player.position = (tile.x, tile.y)
         tile.discovered = True
         self.player.endurance -= 2
@@ -842,6 +988,7 @@ class JungleGUI:
     def _do_explore(self, tile, supply):
         if self.player.inventory.remove(supply, 1):
             found = tile.explore(self.player.position)
+            self.add_fx("ring", at=(tile.x, tile.y), dur=1100)
             self.close_modal()
             self.notify("Exploration complete. Found: " + (", ".join(found) if found else "nothing new") + ".", 4)
 
@@ -858,6 +1005,9 @@ class JungleGUI:
         self.open_modal("TILE CONTENT", [(line, line) for line in (details or ["Nothing here."])], "Contents of selected tile.", lambda _: None)
 
     def mine_resource(self, tile, mineral):
+        if (tile.x, tile.y) != tuple(self.player.position):
+            self.notify("You must be standing on this tile.")
+            return
         if self.player.endurance <= 0:
             self.notify("You are too tired to mine.")
             return
@@ -1029,6 +1179,9 @@ class JungleGUI:
 
     # ---------- Tile objects, storage and machines ----------
     def open_tile_object(self, tile, kind, obj):
+        if (tile.x, tile.y) != tuple(self.player.position):
+            self.notify("You must be standing on this tile.")
+            return
         if kind == "structure":
             if obj.name == "Your Truck":
                 options = data.truck_options
